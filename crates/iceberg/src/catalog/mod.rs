@@ -2528,7 +2528,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
             err.message(),
-            "Cannot change encryption.key-id after a table is created"
+            "Cannot remove encryption.key-id from an encrypted table"
         );
     }
 
