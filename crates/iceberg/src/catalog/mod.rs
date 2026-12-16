@@ -50,7 +50,8 @@ use crate::runtime::Runtime;
 use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
-    TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    TableMetadataRef, TableProperties, UnboundPartitionSpec, ViewFormatVersion,
+    ViewRepresentations, ViewVersion, check_encryption_key_id_unchanged,
 };
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -709,6 +710,10 @@ pub enum TableUpdate {
 
 impl TableUpdate {
     /// Applies the update to the table metadata builder.
+    ///
+    /// # Errors
+    /// - If the update removes, adds or changes `encryption.key-id`, or upgrades a table
+    ///   that still has one to v3
     pub fn apply(self, builder: TableMetadataBuilder) -> Result<TableMetadataBuilder> {
         match self {
             TableUpdate::AssignUuid { uuid } => Ok(builder.assign_uuid(uuid)),
@@ -730,10 +735,16 @@ impl TableUpdate {
             }
             TableUpdate::RemoveSnapshotRef { ref_name } => Ok(builder.remove_ref(&ref_name)),
             TableUpdate::SetLocation { location } => Ok(builder.set_location(location)),
-            TableUpdate::SetProperties { updates } => builder.set_properties(updates),
-            TableUpdate::RemoveProperties { removals } => builder.remove_properties(&removals),
+            TableUpdate::SetProperties { updates } => {
+                Self::apply_checking_encryption_key_id(builder, |b| b.set_properties(updates))
+            }
+            TableUpdate::RemoveProperties { removals } => {
+                Self::apply_checking_encryption_key_id(builder, |b| b.remove_properties(&removals))
+            }
             TableUpdate::UpgradeFormatVersion { format_version } => {
-                builder.upgrade_format_version(format_version)
+                Self::apply_checking_encryption_key_id(builder, |b| {
+                    b.upgrade_format_version(format_version)
+                })
             }
             TableUpdate::RemovePartitionSpecs { spec_ids } => {
                 builder.remove_partition_specs(&spec_ids)
@@ -756,6 +767,23 @@ impl TableUpdate {
                 Ok(builder.remove_encryption_key(&key_id))
             }
         }
+    }
+
+    fn apply_checking_encryption_key_id(
+        builder: TableMetadataBuilder,
+        apply: impl FnOnce(TableMetadataBuilder) -> Result<TableMetadataBuilder>,
+    ) -> Result<TableMetadataBuilder> {
+        let key = TableProperties::PROPERTY_ENCRYPTION_KEY_ID;
+        let base_format_version = builder.metadata().format_version;
+        let base_key_id = builder.metadata().properties.get(key).cloned();
+        let builder = apply(builder)?;
+        check_encryption_key_id_unchanged(
+            base_format_version,
+            base_key_id.as_deref(),
+            builder.metadata().format_version,
+            builder.metadata().properties.get(key).map(String::as_str),
+        )?;
+        Ok(builder)
     }
 }
 
@@ -1164,8 +1192,8 @@ mod tests {
         BlobMetadata, EncryptedKey, FormatVersion, MAIN_BRANCH, NestedField, NullOrder, Operation,
         PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SnapshotReference,
         SnapshotRetention, SortDirection, SortField, SortOrder, SqlViewRepresentation,
-        StatisticsFile, Summary, TableMetadata, TableMetadataBuilder, Transform, Type,
-        UnboundPartitionField, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation,
+        StatisticsFile, Summary, TableMetadata, TableMetadataBuilder, TableProperties, Transform,
+        Type, UnboundPartitionField, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation,
         ViewRepresentations, ViewVersion,
     };
     use crate::table::Table;
@@ -2500,6 +2528,60 @@ mod tests {
             TableUpdate::RemoveEncryptionKey {
                 key_id: "a".to_string(),
             },
+        );
+    }
+
+    fn v2_table_metadata() -> TableMetadata {
+        let file = File::open(format!(
+            "{}/testdata/table_metadata/TableMetadataV2Valid.json",
+            env!("CARGO_MANIFEST_DIR"),
+        ))
+        .unwrap();
+        serde_json::from_reader(BufReader::new(file)).unwrap()
+    }
+
+    fn set_encryption_key_id() -> TableUpdate {
+        TableUpdate::SetProperties {
+            updates: HashMap::from([(
+                TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+                "master-1".to_string(),
+            )]),
+        }
+    }
+
+    fn upgrade_to_v3() -> TableUpdate {
+        TableUpdate::UpgradeFormatVersion {
+            format_version: FormatVersion::V3,
+        }
+    }
+
+    #[test]
+    fn test_table_update_apply_rejects_encryption_key_id_set_before_upgrade_to_v3() {
+        let builder = set_encryption_key_id()
+            .apply(v2_table_metadata().into_builder(None))
+            .unwrap();
+
+        let err = upgrade_to_v3().apply(builder).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot upgrade to v3 while encryption.key-id is set, remove it first"
+        );
+    }
+
+    #[test]
+    fn test_table_update_apply_rejects_encryption_key_id_set_after_upgrade_to_v3() {
+        let builder = upgrade_to_v3()
+            .apply(v2_table_metadata().into_builder(None))
+            .unwrap();
+
+        let err = set_encryption_key_id().apply(builder).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot add encryption.key-id to an existing table"
         );
     }
 

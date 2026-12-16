@@ -1187,6 +1187,10 @@ impl TableMetadataBuilder {
         self
     }
 
+    pub(crate) fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
     /// Build the table metadata.
     pub fn build(mut self) -> Result<TableMetadataBuildResult> {
         self.metadata.last_updated_ms = self
