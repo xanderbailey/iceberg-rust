@@ -69,7 +69,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::{TableProperties, check_encryption_key_id_unchanged};
+use crate::spec::TableProperties;
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
@@ -103,9 +103,10 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        let new_metadata = metadata_builder.build()?.metadata;
-        check_encryption_key_id_unchanged(table.metadata(), &new_metadata)?;
-        table.into_builder().metadata(new_metadata).build()
+        table
+            .into_builder()
+            .metadata(metadata_builder.build()?.metadata)
+            .build()
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.

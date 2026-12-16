@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use crate::Result;
 use crate::TableUpdate::UpgradeFormatVersion;
 use crate::error::invalid_data;
-use crate::spec::FormatVersion;
+use crate::spec::{FormatVersion, TableProperties, check_encryption_key_id_unchanged};
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, StatelessAction};
 
@@ -59,10 +59,21 @@ impl UpgradeFormatVersionAction {
 
 #[async_trait]
 impl StatelessAction for UpgradeFormatVersionAction {
-    async fn commit(&self, _table: &Table) -> Result<ActionCommit> {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         let format_version = self.format_version.ok_or_else(|| {
             invalid_data!("FormatVersion is not set for UpgradeFormatVersionAction!")
         })?;
+
+        let base_format_version = table.metadata().format_version();
+        // A downgrade is left for the metadata builder to reject.
+        if format_version > base_format_version {
+            let key_id = table
+                .metadata()
+                .properties()
+                .get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+                .map(String::as_str);
+            check_encryption_key_id_unchanged(base_format_version, key_id, format_version, key_id)?;
+        }
 
         Ok(ActionCommit::new(
             vec![UpgradeFormatVersion { format_version }],
@@ -75,9 +86,12 @@ impl StatelessAction for UpgradeFormatVersionAction {
 mod tests {
     use as_any::Downcast;
 
-    use crate::spec::FormatVersion;
+    use crate::ErrorKind;
+    use crate::spec::{FormatVersion, TableProperties};
+    use crate::test_utils::make_encrypted_table;
     use crate::transaction::Transaction;
     use crate::transaction::action::{ActionEntry, ApplyTransactionAction};
+    use crate::transaction::tests::make_v2_table;
     use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
 
     #[test]
@@ -98,5 +112,52 @@ mod tests {
             .action();
 
         assert_eq!(action.format_version, Some(FormatVersion::V2));
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_format_version_rejects_v2_table_with_encryption_key_id() {
+        let v2_table = make_v2_table();
+        let mut metadata = v2_table.metadata().clone();
+        metadata.properties.insert(
+            TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+            "master-1".to_string(),
+        );
+        let table = v2_table.into_builder().metadata(metadata).build().unwrap();
+        let tx = Transaction::new(&table);
+        let mut tx = tx
+            .upgrade_table_version()
+            .set_format_version(FormatVersion::V3)
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.actions[0].commit(&table).await.err().unwrap();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot upgrade to v3 while encryption.key-id is set, remove it first"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_format_version_leaves_a_downgrade_to_the_metadata_builder() {
+        let table = make_encrypted_table().await;
+        let tx = Transaction::new(&table);
+        let mut tx = tx
+            .upgrade_table_version()
+            .set_format_version(FormatVersion::V2)
+            .apply(tx)
+            .unwrap();
+        let mut action_commit = tx.actions[0].commit(&table).await.unwrap();
+
+        let err = Transaction::update_table_metadata(table, &action_commit.take_updates())
+            .err()
+            .unwrap();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot downgrade FormatVersion from v3 to v2"
+        );
     }
 }

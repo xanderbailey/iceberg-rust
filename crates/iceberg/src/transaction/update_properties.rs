@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 
+use crate::spec::{TableProperties, check_encryption_key_id_unchanged};
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, StatelessAction};
 use crate::{Error, ErrorKind, Result, TableUpdate};
@@ -76,7 +77,7 @@ impl UpdatePropertiesAction {
 
 #[async_trait]
 impl StatelessAction for UpdatePropertiesAction {
-    async fn commit(&self, _table: &Table) -> Result<ActionCommit> {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         if let Some(overlapping_key) = self.removals.iter().find(|k| self.updates.contains_key(*k))
         {
             return Err(Error::new(
@@ -84,6 +85,16 @@ impl StatelessAction for UpdatePropertiesAction {
                 format!("Key {overlapping_key} is present in both removal set and update set"),
             ));
         }
+
+        let key = TableProperties::PROPERTY_ENCRYPTION_KEY_ID;
+        let format_version = table.metadata().format_version();
+        let base_key_id = table.metadata().properties().get(key).map(String::as_str);
+        let new_key_id = if self.removals.contains(key) {
+            None
+        } else {
+            self.updates.get(key).map(String::as_str).or(base_key_id)
+        };
+        check_encryption_key_id_unchanged(format_version, base_key_id, format_version, new_key_id)?;
 
         let updates: Vec<TableUpdate> = vec![
             TableUpdate::SetProperties {
@@ -104,9 +115,11 @@ mod tests {
 
     use as_any::Downcast;
 
+    use crate::ErrorKind;
+    use crate::spec::TableProperties;
     use crate::transaction::Transaction;
     use crate::transaction::action::{ActionEntry, ApplyTransactionAction};
-    use crate::transaction::tests::make_v2_table;
+    use crate::transaction::tests::{make_v2_table, make_v3_minimal_table};
     use crate::transaction::update_properties::UpdatePropertiesAction;
 
     #[test]
@@ -132,5 +145,27 @@ mod tests {
         );
 
         assert_eq!(action.removals, HashSet::from(["b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn test_update_properties_rejects_adding_encryption_key_id_to_existing_table() {
+        let table = make_v3_minimal_table();
+        let tx = Transaction::new(&table);
+        let mut tx = tx
+            .update_table_properties()
+            .set(
+                TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+                "master-1".to_string(),
+            )
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.actions[0].commit(&table).await.err().unwrap();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot add encryption.key-id to an existing table"
+        );
     }
 }
